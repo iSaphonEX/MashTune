@@ -95,7 +95,11 @@ void MashTuneAudioProcessor::prepareToPlay(double sampleRate, int /*samplesPerBl
     mainDetector.prepare(sampleRate, 2048, 256);
     refDetector.prepare(sampleRate, 2048, 256);
 
-    stretch.presetDefault(configuredChannels, static_cast<float>(sampleRate));
+    // Вокальный профиль STFT: окно ~60 мс с 4-кратным перекрытием вместо миксовых 120 мс
+    const int intervalSamples = std::max(128, static_cast<int>(sampleRate * 0.015));
+    const int blockSamples    = intervalSamples * 4;
+    stretch.configure(configuredChannels, blockSamples, intervalSamples);
+    stretch.setFormantBase(static_cast<float>(180.0 / sampleRate));
     stretch.reset();
 
     totalLatency = stretch.inputLatency() + stretch.outputLatency();
@@ -122,6 +126,16 @@ static float freqToMidi(float freq)
     return (freq > 20.0f) ? (69.0f + 12.0f * std::log2(freq / 440.0f)) : 0.0f;
 }
 
+static float softLimit(float x)
+{
+    constexpr float threshold = 0.85f;
+    constexpr float knee = 0.14f;
+    const float ax = std::abs(x);
+    if (ax <= threshold)
+        return x;
+    return std::copysign(threshold + knee * std::tanh((ax - threshold) / knee), x);
+}
+
 void MashTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     juce::ScopedNoDenormals noDenormals;
@@ -146,8 +160,9 @@ void MashTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce
 
     const float gateLinear      = juce::Decibels::decibelsToGain(gateDb);
     const float sampleCoeff     = std::exp(-1.0f / (static_cast<float>(currentSampleRate) * (speedMs * 0.001f)));
-    const int   maxHoldSamples  = static_cast<int>(currentSampleRate * 0.35); // 350 мс удержания через согласные
-    const float tonalityLimit   = 8000.0f / static_cast<float>(currentSampleRate);
+    const int   maxHoldSamples  = static_cast<int>(currentSampleRate * 0.35);
+    // Не питч-шифтим шипящие и воздух выше 3.6 кГц — убирает металлический песок на верхах
+    const float tonalityLimit   = 3600.0f / static_cast<float>(currentSampleRate);
 
     float scPeak = 0.0f;
 
@@ -188,7 +203,7 @@ void MashTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce
                     const float refMidi  = ScaleQuantizer::snap(freqToMidi(fRef), scaleMode, rootNote);
                     float diff = refMidi - mainMidi;
 
-                    if (octaveMode == 0) // Auto (Smart) с гистерезисом
+                    if (octaveMode == 0) // Auto (Smart): мягкий коридор ±7.5 st без экстремальных растяжек
                     {
                         float baseDiff = diff;
                         while (baseDiff > 6.0f)  baseDiff -= 12.0f;
@@ -202,7 +217,7 @@ void MashTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce
                             const float candidates[2] = { baseDiff - 12.0f, baseDiff + 12.0f };
                             for (float cand : candidates)
                             {
-                                if (cand >= -9.5f && cand <= 9.5f)
+                                if (cand >= -7.5f && cand <= 7.5f)
                                 {
                                     const float dist = std::abs(cand - smoothedSemitones);
                                     if (dist < bestDist)
@@ -228,9 +243,8 @@ void MashTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce
                         diff += 12.0f;
                     }
 
-                    const float nextTarget = std::clamp(diff, -18.0f, 18.0f) * amount;
+                    const float nextTarget = std::clamp(diff, -14.0f, 14.0f) * amount;
 
-                    // Защита от резкого однокадрового срыва на октаву
                     if (holdCounter > 0 && std::abs(nextTarget - targetSemitones) > 8.5f)
                         targetSemitones += std::clamp(nextTarget - targetSemitones, -3.5f, 3.5f);
                     else
@@ -244,7 +258,6 @@ void MashTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce
                 }
                 else
                 {
-                    // На согласных и коротких паузах сохраняем текущий сдвиг без провала в 0
                     uiMainMidiNote.store(mainVoiced ? freqToMidi(fMain) : 0.0f);
                     uiRefMidiNote.store(refVoiced ? ScaleQuantizer::snap(freqToMidi(fRef), scaleMode, rootNote) : 0.0f);
 
@@ -278,8 +291,14 @@ void MashTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce
         const float sliceCoeff = std::pow(sampleCoeff, static_cast<float>(slice));
         smoothedSemitones = sliceCoeff * smoothedSemitones + (1.0f - sliceCoeff) * targetSemitones;
 
+        // Мягкая компенсация формант: не ломает тембр и не даёт хрипа при больших сдвигах вверх
+        const float compRatio = (smoothedSemitones > 4.0f) ? 0.65f : 0.85f;
+        const float effectiveFormant = preserveFormant
+            ? std::clamp(formantShift - smoothedSemitones * compRatio, -7.5f, 7.5f)
+            : std::clamp(formantShift, -12.0f, 12.0f);
+
         stretch.setTransposeSemitones(smoothedSemitones, tonalityLimit);
-        stretch.setFormantSemitones(formantShift, preserveFormant);
+        stretch.setFormantSemitones(effectiveFormant, false);
 
         stretch.process(scratchIn.getArrayOfWritePointers(), slice,
                         scratchOut.getArrayOfWritePointers(), slice);
@@ -289,7 +308,7 @@ void MashTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce
             auto* dst = mainBus.getWritePointer(ch, offset);
             const auto* wet = scratchOut.getReadPointer(ch);
             for (int s = 0; s < slice; ++s)
-                dst[s] = dst[s] * (1.0f - mix) + wet[s] * mix;
+                dst[s] = softLimit(dst[s] * (1.0f - mix) + wet[s] * mix);
         }
     }
 
