@@ -62,9 +62,9 @@ void MashTuneLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, int 
                   (radius - 10.0f) * 2.0f, (radius - 10.0f) * 2.0f);
 
     g.setColour(Palette::textPrimary);
-    g.setFont(juce::FontOptions(13.0f, juce::Font::bold));
+    g.setFont(juce::FontOptions(12.5f, juce::Font::bold));
     g.drawFittedText(slider.getTextFromValue(slider.getValue()),
-                     bounds.toNearestInt(), juce::Justification::centred, 1);
+                     bounds.reduced(10.0f).toNearestInt(), juce::Justification::centred, 1);
 }
 
 void MashTuneLookAndFeel::drawButtonBackground(juce::Graphics& g, juce::Button& button,
@@ -183,7 +183,7 @@ MashTuneAudioProcessorEditor::MashTuneAudioProcessorEditor(MashTuneAudioProcesso
     };
 
     setupCombo(octaveBox, octaveLabel, "OCTAVE",
-               { "Auto Register", "-2 Octaves", "-1 Octave", "Exact Match", "+1 Octave", "+2 Octaves" });
+               { "Exact Match", "Auto Register", "Auto (Closest)", "-1 Octave", "+1 Octave", "-2 Octaves", "+2 Octaves" });
     setupCombo(scaleBox, scaleLabel, "SCALE SNAP",
                { "Off (Exact Ref)", "Chromatic", "Major", "Natural Minor", "Harmonic Minor", "Pentatonic Maj", "Pentatonic Min" });
     setupCombo(rootBox, rootLabel, "KEY",
@@ -351,7 +351,7 @@ void MashTuneAudioProcessorEditor::paint(juce::Graphics& g)
     g.fillRoundedRectangle(tagArea, 5.0f);
     g.setColour(Palette::vocalViolet);
     g.setFont(juce::FontOptions(10.5f, juce::Font::bold));
-    g.drawText("v0.0.4", tagArea, juce::Justification::centred);
+    g.drawText("v0.0.5", tagArea, juce::Justification::centred);
 
     // Бейдж статуса справа вверху
     const int modeIdx = static_cast<int>(processor.apvts.getRawParameterValue("mode")->load());
