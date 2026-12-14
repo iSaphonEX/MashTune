@@ -183,7 +183,7 @@ MashTuneAudioProcessorEditor::MashTuneAudioProcessorEditor(MashTuneAudioProcesso
     };
 
     setupCombo(octaveBox, octaveLabel, "OCTAVE",
-               { "Auto (Smart)", "-1 Octave", "Exact Match", "+1 Octave" });
+               { "Auto Register", "-2 Octaves", "-1 Octave", "Exact Match", "+1 Octave", "+2 Octaves" });
     setupCombo(scaleBox, scaleLabel, "SCALE SNAP",
                { "Off (Exact Ref)", "Chromatic", "Major", "Natural Minor", "Harmonic Minor", "Pentatonic Maj", "Pentatonic Min" });
     setupCombo(rootBox, rootLabel, "KEY",
@@ -351,7 +351,7 @@ void MashTuneAudioProcessorEditor::paint(juce::Graphics& g)
     g.fillRoundedRectangle(tagArea, 5.0f);
     g.setColour(Palette::vocalViolet);
     g.setFont(juce::FontOptions(10.5f, juce::Font::bold));
-    g.drawText("v0.0.3", tagArea, juce::Justification::centred);
+    g.drawText("v0.0.4", tagArea, juce::Justification::centred);
 
     // Бейдж статуса справа вверху
     const int modeIdx = static_cast<int>(processor.apvts.getRawParameterValue("mode")->load());
@@ -396,7 +396,6 @@ void MashTuneAudioProcessorEditor::paint(juce::Graphics& g)
     g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
     g.drawText(badgeText, 652, 15, 138, 26, juce::Justification::centredLeft);
 
-    // Центральная область: в режиме MIDI Editor рисуем только подсказку в тулбаре
     if (modeIdx == 1)
     {
         g.setColour(Palette::textMuted);
@@ -406,7 +405,6 @@ void MashTuneAudioProcessorEditor::paint(juce::Graphics& g)
     }
     else
     {
-        // Живой график питча для режимов Sidechain и MIDI In
         auto graphArea = juce::Rectangle<float>(24.0f, 56.0f, 772.0f, 296.0f);
         g.setColour(Palette::panelBg);
         g.fillRoundedRectangle(graphArea, 12.0f);
@@ -505,13 +503,11 @@ void MashTuneAudioProcessorEditor::paint(juce::Graphics& g)
 
 void MashTuneAudioProcessorEditor::resized()
 {
-    // Кнопки режимов и Formant Lock в шапке
     modeSidechainBtn.setBounds(196, 15, 92, 26);
     modeEditorBtn.setBounds   (292, 15, 96, 26);
     modeMidiInBtn.setBounds   (392, 15, 86, 26);
     formantsButton.setBounds  (496, 15, 120, 26);
 
-    // Тулбар MIDI-редактора и сам Piano Roll
     recRefBtn.setBounds  (24,  58, 96, 26);
     gridBox.setBounds    (128, 58, 108, 26);
     followBtn.setBounds  (244, 58, 76, 26);
@@ -523,7 +519,6 @@ void MashTuneAudioProcessorEditor::resized()
 
     midiRoll.setBounds(24, 90, 772, 262);
 
-    // Верхняя полоса селекторов
     octaveLabel.setBounds(44,  374, 216, 16);
     octaveBox.setBounds  (44,  392, 216, 28);
 
@@ -533,7 +528,6 @@ void MashTuneAudioProcessorEditor::resized()
     rootLabel.setBounds  (544, 374, 232, 16);
     rootBox.setBounds    (544, 392, 232, 28);
 
-    // 5 основных ручек
     const int knobSize = 92;
     const int knobY    = 444;
     const int labelY   = knobY + knobSize + 2;
