@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MashTune VERSION 0.0.3)
+project(MashTune VERSION 0.0.4)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,27 +13,37 @@ FetchContent_Declare(
 )
 
 FetchContent_Declare(
-    signalsmith-linear
-    GIT_REPOSITORY https://github.com/Signalsmith-Audio/linear.git
-    GIT_TAG de55e6a50ffcf6f8f43f649692d94691c7025151
+    rubberband
+    GIT_REPOSITORY https://github.com/breakfastquay/rubberband.git
+    GIT_TAG v4.0.0
 )
 
-FetchContent_Declare(
-    signalsmith-stretch
-    GIT_REPOSITORY https://github.com/Signalsmith-Audio/signalsmith-stretch.git
-    GIT_TAG a670068d9aeb64913331d5cc29337b19a457a7df
+FetchContent_MakeAvailable(JUCE rubberband)
+
+# Собираем Rubber Band v4.0.0 как отдельную статическую библиотеку (C++14 для полной совместимости с MSVC)
+add_library(rubberband_lib STATIC
+    "${rubberband_SOURCE_DIR}/single/RubberBandSingle.cpp"
 )
 
-FetchContent_MakeAvailable(JUCE signalsmith-linear signalsmith-stretch)
+target_include_directories(rubberband_lib SYSTEM PUBLIC
+    "${rubberband_SOURCE_DIR}"
+)
 
-foreach(lib signalsmith-stretch signalsmith-linear)
-    if(TARGET ${lib})
-        get_target_property(_inc ${lib} INTERFACE_INCLUDE_DIRECTORIES)
-        if(_inc)
-            set_target_properties(${lib} PROPERTIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_inc}")
-        endif()
-    endif()
-endforeach()
+set_target_properties(rubberband_lib PROPERTIES
+    CXX_STANDARD 14
+    CXX_STANDARD_REQUIRED ON
+    POSITION_INDEPENDENT_CODE ON
+)
+
+if(WIN32)
+    target_compile_definitions(rubberband_lib PRIVATE _WIN32 NOMINMAX _USE_MATH_DEFINES)
+endif()
+
+if(MSVC)
+    target_compile_options(rubberband_lib PRIVATE /W0 /O2)
+else()
+    target_compile_options(rubberband_lib PRIVATE -w -O3)
+endif()
 
 juce_add_plugin(MashTune
     COMPANY_NAME "MashTuneAudio"
@@ -56,7 +66,6 @@ target_sources(MashTune PRIVATE
 
 target_include_directories(MashTune PRIVATE
     Source
-    "${signalsmith-stretch_SOURCE_DIR}"
 )
 
 target_compile_definitions(MashTune PUBLIC
@@ -66,7 +75,7 @@ target_compile_definitions(MashTune PUBLIC
 )
 
 target_link_libraries(MashTune PRIVATE
-    signalsmith-stretch
+    rubberband_lib
     juce::juce_audio_utils
     juce::juce_dsp
 PUBLIC
