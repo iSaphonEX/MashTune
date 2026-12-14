@@ -5,45 +5,29 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    name: Build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            artifact_name: MashTune-VST3-Windows
-          - os: macos-latest
-            artifact_name: MashTune-VST3-macOS-Universal
+    name: Build (Windows)
+    runs-on: windows-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Configure CMake (Windows)
-        if: runner.os == 'Windows'
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release
-
-      - name: Configure CMake (macOS Universal)
-        if: runner.os == 'macOS'
-        run: >
-          cmake -B build -G Xcode
-          -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
-          -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
 
       - name: Build MashTune VST3
         run: cmake --build build --config Release --target MashTune_VST3 --parallel
 
-      - name: Ad-hoc sign VST3 (macOS)
-        if: runner.os == 'macOS'
-        run: codesign --force --deep --sign - build/MashTune_artefacts/Release/VST3/MashTune.vst3
-
       - name: Upload VST3 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact_name }}
+          name: MashTune-VST3-Windows
           path: build/MashTune_artefacts/Release/VST3
           if-no-files-found: error
           retention-days: 30
