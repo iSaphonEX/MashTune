@@ -18,14 +18,14 @@ public:
         analysisBuffer.assign(static_cast<size_t>(windowSize), 0.0f);
         yinBuffer.assign(static_cast<size_t>(halfSize), 0.0f);
 
-        // 1-полюсный ФВЧ (85 Гц) — убирает саб-низ и остатки бочки/баса
+        // 1-полюсный ФВЧ (80 Гц) — убирает саб-низ и остатки бочки
         constexpr float twoPi = 6.28318530718f;
-        const float rc = 1.0f / (twoPi * 85.0f);
+        const float rc = 1.0f / (twoPi * 80.0f);
         const float dt = 1.0f / static_cast<float>(sampleRate);
         hpAlpha = rc / (rc + dt);
 
-        // 2-полюсный ФНЧ Баттерворта (700 Гц) — подавляет шипящие и верхние гармоники
-        const float w0 = twoPi * 700.0f / static_cast<float>(sampleRate);
+        // 2-полюсный ФНЧ Баттерворта (1200 Гц) — пропускает высокие ноты, гасит шипящие
+        const float w0 = twoPi * 1200.0f / static_cast<float>(sampleRate);
         const float cosW0 = std::cos(w0);
         const float alpha = std::sin(w0) / (2.0f * 0.70710678f);
         const float a0 = 1.0f + alpha;
@@ -51,7 +51,6 @@ public:
 
     bool pushSample(float sample, float rmsGateThreshold)
     {
-        // Полосовая фильтрация только для цепи детекции
         const float hpOut = hpAlpha * (hpPrevOut + sample - hpPrevIn);
         hpPrevIn = sample;
         hpPrevOut = hpOut;
@@ -97,9 +96,9 @@ private:
             return;
         }
 
-        // Основной тон вокала: 80..680 Гц
-        const int minTau = std::max(2, static_cast<int>(sampleRate / 680.0));
-        const int maxTau = std::min(halfSize - 1, static_cast<int>(sampleRate / 80.0));
+        // Полный вокальный диапазон: 75..1050 Гц
+        const int minTau = std::max(2, static_cast<int>(sampleRate / 1050.0));
+        const int maxTau = std::min(halfSize - 1, static_cast<int>(sampleRate / 75.0));
 
         std::fill(yinBuffer.begin(), yinBuffer.end(), 0.0f);
         for (int tau = 1; tau <= maxTau; ++tau)
@@ -124,7 +123,7 @@ private:
                 : 1.0f;
         }
 
-        constexpr float yinThreshold = 0.12f;
+        constexpr float yinThreshold = 0.14f;
         int tauEstimate = -1;
         for (int tau = minTau; tau < maxTau; ++tau)
         {
@@ -145,7 +144,7 @@ private:
             return;
         }
 
-        // Защита от октавных «иголок» вверх (если 2*tau даёт заметно более чистый минимум)
+        // Аккуратная проверка на октаву выше (только если субгармоника явно чище)
         const int doubleTau = tauEstimate * 2;
         if (doubleTau > minTau && doubleTau < maxTau - 2)
         {
@@ -159,7 +158,7 @@ private:
                     bestDouble = t;
                 }
             }
-            if (minVal < 0.5f * yinBuffer[static_cast<size_t>(tauEstimate)])
+            if (minVal < 0.35f * yinBuffer[static_cast<size_t>(tauEstimate)])
                 tauEstimate = bestDouble;
         }
 
@@ -177,7 +176,6 @@ private:
         const float rawFreq = static_cast<float>(sampleRate / betterTau);
         lastConfidence = std::clamp(1.0f - yinBuffer[static_cast<size_t>(tauEstimate)], 0.0f, 1.0f);
 
-        // 5-точечный медианный фильтр без загрязнения стартовым выбросом
         if (voicedStreak < 5)
         {
             medianBuf[static_cast<size_t>(voicedStreak)] = rawFreq;
