@@ -2,8 +2,10 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "signalsmith-stretch.h"
 #include <atomic>
+#include <vector>
 #include "YinPitchDetector.h"
 #include "ScaleQuantizer.h"
+#include "MidiNoteData.h"
 
 class MashTuneAudioProcessor : public juce::AudioProcessor
 {
@@ -20,7 +22,7 @@ public:
     bool hasEditor() const override { return true; }
 
     const juce::String getName() const override { return "MashTune"; }
-    bool acceptsMidi() const override { return false; }
+    bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
     double getTailLengthSeconds() const override { return 0.0; }
@@ -37,24 +39,33 @@ public:
     juce::AudioProcessorValueTreeState apvts;
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
 
-    // Потокобезопасные данные для UI
-    std::atomic<float> uiMainMidiNote   { 0.0f };
-    std::atomic<float> uiRefMidiNote    { 0.0f };
-    std::atomic<float> uiTunedMidiNote  { 0.0f };
-    std::atomic<float> uiShiftSemitones { 0.0f };
-    std::atomic<bool>  uiSidechainActive { false };
-    std::atomic<bool>  uiPitchLocked    { false };
+    MidiNoteTrack& getNoteTrack() { return noteTrack; }
+
+    // Потокобезопасные данные для UI и Piano Roll
+    std::atomic<float>  uiMainMidiNote    { 0.0f };
+    std::atomic<float>  uiRefMidiNote     { 0.0f };
+    std::atomic<float>  uiTargetMidiNote  { 0.0f };
+    std::atomic<float>  uiTunedMidiNote   { 0.0f };
+    std::atomic<float>  uiShiftSemitones  { 0.0f };
+    std::atomic<bool>   uiSidechainActive { false };
+    std::atomic<bool>   uiPitchLocked     { false };
+    std::atomic<double> uiPlayheadPpq     { 0.0 };
+    std::atomic<bool>   uiIsPlaying       { false };
+    std::atomic<int>    uiLiveMidiNote    { -1 };
 
 private:
-    static constexpr int kSubBlockSize = 64;
+    static constexpr int kSubBlockSize = 256;
 
     YinPitchDetector mainDetector;
     YinPitchDetector refDetector;
     signalsmith::stretch::SignalsmithStretch<float> stretch;
+    MidiNoteTrack noteTrack;
 
     juce::AudioBuffer<float> scratchIn;
     juce::AudioBuffer<float> scratchOut;
     juce::AudioBuffer<float> dryDelayBuffer;
+
+    std::vector<int> activeMidiNotes;
 
     int configuredChannels = 2;
     int totalLatency = 0;
@@ -63,7 +74,9 @@ private:
     double currentSampleRate = 44100.0;
     float smoothedSemitones = 0.0f;
     float targetSemitones = 0.0f;
-    int holdCounter = 0;
+    float smoothedMainMidi = 0.0f;
+    int   mainUnvoicedFrames = 0;
+    int   holdCounter = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MashTuneAudioProcessor)
 };
