@@ -1,7 +1,13 @@
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
-#include "signalsmith-stretch.h"
+#if JUCE_WINDOWS
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+#endif
+#include "rubberband/RubberBandLiveShifter.h"
 #include <atomic>
+#include <memory>
 #include <vector>
 #include "YinPitchDetector.h"
 #include "ScaleQuantizer.h"
@@ -54,20 +60,22 @@ public:
     std::atomic<int>    uiLiveMidiNote    { -1 };
 
 private:
-    static constexpr int kSubBlockSize = 256;
-
     YinPitchDetector mainDetector;
     YinPitchDetector refDetector;
-    signalsmith::stretch::SignalsmithStretch<float> stretch;
+    std::unique_ptr<RubberBand::RubberBandLiveShifter> liveShifter;
     MidiNoteTrack noteTrack;
 
-    juce::AudioBuffer<float> scratchIn;
-    juce::AudioBuffer<float> scratchOut;
+    // Буферы потоковой подачи в RubberBandLiveShifter и выравнивания Dry/Consonant Bypass
+    juce::AudioBuffer<float> rbInFifo;
+    juce::AudioBuffer<float> rbOutFifo;
     juce::AudioBuffer<float> dryDelayBuffer;
+    std::vector<float>       voicedDelayBuf;
 
     std::vector<int> activeMidiNotes;
 
     int configuredChannels = 2;
+    int rbBlockSize = 512;
+    int rbFifoPos = 0;
     int totalLatency = 0;
     int dryDelayPos = 0;
 
@@ -77,6 +85,22 @@ private:
     float smoothedMainMidi = 0.0f;
     int   mainUnvoicedFrames = 0;
     int   holdCounter = 0;
+    bool  pitchLockedLocal = false;
+
+    // Умное выравнивание регистра (Auto Register)
+    float avgMainMidi = 0.0f;
+    float avgTargetMidi = 0.0f;
+    float autoOctaveOffset = 0.0f;
+
+    // Быстрый детектор шипящих/согласных (Consonant Bypass)
+    float sibHpAlpha = 0.7f;
+    float sibHpPrevIn = 0.0f;
+    float sibHpPrevOut = 0.0f;
+    float sibLowEnv = 0.0f;
+    float sibHighEnv = 0.0f;
+    float sibEnvCoeff = 0.99f;
+    float voicedBlend = 0.0f;
+    float voicedBlendCoeff = 0.995f;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MashTuneAudioProcessor)
 };
