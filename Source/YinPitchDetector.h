@@ -7,24 +7,28 @@
 class YinPitchDetector
 {
 public:
-    void prepare(double newSampleRate, int bufferSize = 2048, int hop = 256)
+    void prepare(double newSampleRate)
     {
         sampleRate = newSampleRate;
-        windowSize = bufferSize;
-        hopSize = hop;
-        halfSize = windowSize / 2;
+        decimFactor = (sampleRate > 64000.0) ? 4 : 2;
+        detSampleRate = sampleRate / static_cast<double>(decimFactor);
+
+        // ~34.8 мс окно и ~2.9 мс шаг при 44.1 кГц (в 3 раза быстрее по CPU)
+        windowSize = 768;
+        halfSize   = windowSize / 2;
+        hopSize    = 64;
 
         ringBuffer.assign(static_cast<size_t>(windowSize), 0.0f);
         analysisBuffer.assign(static_cast<size_t>(windowSize), 0.0f);
         yinBuffer.assign(static_cast<size_t>(halfSize), 0.0f);
 
-        // 1-полюсный ФВЧ (80 Гц) — убирает саб-низ и остатки бочки
+        // 1-полюсный ФВЧ (75 Гц) — убирает саб-низ
         constexpr float twoPi = 6.28318530718f;
-        const float rc = 1.0f / (twoPi * 80.0f);
+        const float rc = 1.0f / (twoPi * 75.0f);
         const float dt = 1.0f / static_cast<float>(sampleRate);
         hpAlpha = rc / (rc + dt);
 
-        // 2-полюсный ФНЧ Баттерворта (1200 Гц) — пропускает высокие ноты, гасит шипящие
+        // 2-полюсный ФНЧ Баттерворта (1200 Гц) — антиалиасинг + отсечка шипящих
         const float w0 = twoPi * 1200.0f / static_cast<float>(sampleRate);
         const float cosW0 = std::cos(w0);
         const float alpha = std::sin(w0) / (2.0f * 0.70710678f);
@@ -40,13 +44,19 @@ public:
         lpZ1 = 0.0f;
         lpZ2 = 0.0f;
 
+        decimCounter = 0;
         writePos = 0;
         samplesSinceLastAnalysis = 0;
         lastFrequency = 0.0f;
         lastConfidence = 0.0f;
         lastRms = 0.0f;
         voicedStreak = 0;
-        medianBuf.fill(0.0f);
+        medianBuf = { 0.0f, 0.0f, 0.0f };
+    }
+
+    int getLookaheadSamples() const
+    {
+        return (halfSize + hopSize) * decimFactor;
     }
 
     bool pushSample(float sample, float rmsGateThreshold)
@@ -59,17 +69,23 @@ public:
         lpZ1 = lpB1 * hpOut - lpA1 * filtered + lpZ2;
         lpZ2 = lpB2 * hpOut - lpA2 * filtered;
 
-        ringBuffer[static_cast<size_t>(writePos)] = filtered;
-        writePos = (writePos + 1) % windowSize;
-        samplesSinceLastAnalysis++;
-
-        if (samplesSinceLastAnalysis >= hopSize)
+        bool analyzed = false;
+        if (decimCounter == 0)
         {
-            samplesSinceLastAnalysis = 0;
-            analyze(rmsGateThreshold);
-            return true;
+            ringBuffer[static_cast<size_t>(writePos)] = filtered;
+            writePos = (writePos + 1) % windowSize;
+            samplesSinceLastAnalysis++;
+
+            if (samplesSinceLastAnalysis >= hopSize)
+            {
+                samplesSinceLastAnalysis = 0;
+                analyze(rmsGateThreshold);
+                analyzed = true;
+            }
         }
-        return false;
+
+        decimCounter = (decimCounter + 1) % decimFactor;
+        return analyzed;
     }
 
     float getFrequency() const { return lastFrequency; }
@@ -77,6 +93,11 @@ public:
     float getRms() const { return lastRms; }
 
 private:
+    static float median3(float a, float b, float c)
+    {
+        return std::max(std::min(a, b), std::min(std::max(a, b), c));
+    }
+
     void analyze(float rmsGateThreshold)
     {
         double sumSq = 0.0;
@@ -96,9 +117,9 @@ private:
             return;
         }
 
-        // Полный вокальный диапазон: 75..1050 Гц
-        const int minTau = std::max(2, static_cast<int>(sampleRate / 1050.0));
-        const int maxTau = std::min(halfSize - 1, static_cast<int>(sampleRate / 75.0));
+        // Диапазон вокала: 70..1050 Гц
+        const int minTau = std::max(2, static_cast<int>(detSampleRate / 1050.0));
+        const int maxTau = std::min(halfSize - 1, static_cast<int>(detSampleRate / 70.0));
 
         std::fill(yinBuffer.begin(), yinBuffer.end(), 0.0f);
         for (int tau = 1; tau <= maxTau; ++tau)
@@ -123,7 +144,7 @@ private:
                 : 1.0f;
         }
 
-        constexpr float yinThreshold = 0.14f;
+        constexpr float yinThreshold = 0.15f;
         int tauEstimate = -1;
         for (int tau = minTau; tau < maxTau; ++tau)
         {
@@ -136,6 +157,22 @@ private:
             }
         }
 
+        // Запасной поиск глобального минимума для хриплых и высоких нот
+        if (tauEstimate == -1)
+        {
+            int bestTau = -1;
+            float bestVal = 0.26f;
+            for (int tau = minTau; tau < maxTau; ++tau)
+            {
+                if (yinBuffer[static_cast<size_t>(tau)] < bestVal)
+                {
+                    bestVal = yinBuffer[static_cast<size_t>(tau)];
+                    bestTau = tau;
+                }
+            }
+            tauEstimate = bestTau;
+        }
+
         if (tauEstimate == -1)
         {
             lastFrequency = 0.0f;
@@ -144,7 +181,7 @@ private:
             return;
         }
 
-        // Аккуратная проверка на октаву выше (только если субгармоника явно чище)
+        // Аккуратная защита от ложного захвата 2-й гармоники
         const int doubleTau = tauEstimate * 2;
         if (doubleTau > minTau && doubleTau < maxTau - 2)
         {
@@ -158,7 +195,7 @@ private:
                     bestDouble = t;
                 }
             }
-            if (minVal < 0.35f * yinBuffer[static_cast<size_t>(tauEstimate)])
+            if (minVal < 0.30f * yinBuffer[static_cast<size_t>(tauEstimate)])
                 tauEstimate = bestDouble;
         }
 
@@ -173,40 +210,33 @@ private:
                 betterTau += (s2 - s0) / denom;
         }
 
-        const float rawFreq = static_cast<float>(sampleRate / betterTau);
+        const float rawFreq = static_cast<float>(detSampleRate / betterTau);
         lastConfidence = std::clamp(1.0f - yinBuffer[static_cast<size_t>(tauEstimate)], 0.0f, 1.0f);
 
-        if (voicedStreak < 5)
+        // Быстрый 3-точечный медианный фильтр без стартовой задержки
+        if (voicedStreak == 0)
         {
-            medianBuf[static_cast<size_t>(voicedStreak)] = rawFreq;
-            ++voicedStreak;
-
-            if (voicedStreak < 3)
-            {
-                lastFrequency = 0.0f;
-                return;
-            }
-
-            std::array<float, 5> sorted = medianBuf;
-            std::sort(sorted.begin(), sorted.begin() + voicedStreak);
-            lastFrequency = sorted[static_cast<size_t>(voicedStreak / 2)];
+            medianBuf = { rawFreq, rawFreq, rawFreq };
+            lastFrequency = rawFreq;
         }
         else
         {
-            for (size_t i = 0; i < 4; ++i)
-                medianBuf[i] = medianBuf[i + 1];
-            medianBuf[4] = rawFreq;
-
-            std::array<float, 5> sorted = medianBuf;
-            std::sort(sorted.begin(), sorted.end());
-            lastFrequency = sorted[2];
+            medianBuf[0] = medianBuf[1];
+            medianBuf[1] = medianBuf[2];
+            medianBuf[2] = rawFreq;
+            lastFrequency = (voicedStreak >= 2) ? median3(medianBuf[0], medianBuf[1], medianBuf[2]) : rawFreq;
         }
+        ++voicedStreak;
     }
 
     double sampleRate = 44100.0;
-    int windowSize = 2048;
-    int halfSize = 1024;
-    int hopSize = 256;
+    double detSampleRate = 22050.0;
+    int decimFactor = 2;
+    int decimCounter = 0;
+
+    int windowSize = 768;
+    int halfSize = 384;
+    int hopSize = 64;
 
     float hpAlpha = 0.98f;
     float hpPrevIn = 0.0f;
@@ -226,5 +256,5 @@ private:
     float lastRms = 0.0f;
 
     int voicedStreak = 0;
-    std::array<float, 5> medianBuf { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    std::array<float, 3> medianBuf { 0.0f, 0.0f, 0.0f };
 };
