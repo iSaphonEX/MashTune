@@ -351,7 +351,7 @@ void MashTuneAudioProcessorEditor::paint(juce::Graphics& g)
     g.fillRoundedRectangle(tagArea, 5.0f);
     g.setColour(Palette::vocalViolet);
     g.setFont(juce::FontOptions(10.5f, juce::Font::bold));
-    g.drawText("v0.0.5", tagArea, juce::Justification::centred);
+    g.drawText("v0.0.6", tagArea, juce::Justification::centred);
 
     // Бейдж статуса справа вверху
     const int modeIdx = static_cast<int>(processor.apvts.getRawParameterValue("mode")->load());
