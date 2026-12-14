@@ -256,7 +256,6 @@ void MashTuneAudioProcessorEditor::updateSidechainCapture(double ppq, bool playi
         return;
     }
 
-    // Если плейхед прыгнул назад (луп) — завершаем текущую ноту
     if (isCapturingNote && ppq < captureLastPpq - 0.05)
         commitCapturedNote();
 
@@ -347,12 +346,12 @@ void MashTuneAudioProcessorEditor::paint(juce::Graphics& g)
     g.setFont(juce::FontOptions(21.0f, juce::Font::bold));
     g.drawText("MashTune", 24, 14, 114, 28, juce::Justification::centredLeft);
 
-    auto tagArea = juce::Rectangle<float>(134.0f, 19.0f, 42.0f, 18.0f);
+    auto tagArea = juce::Rectangle<float>(134.0f, 19.0f, 50.0f, 18.0f);
     g.setColour(Palette::vocalViolet.withAlpha(0.18f));
     g.fillRoundedRectangle(tagArea, 5.0f);
     g.setColour(Palette::vocalViolet);
     g.setFont(juce::FontOptions(10.5f, juce::Font::bold));
-    g.drawText("v3.0", tagArea, juce::Justification::centred);
+    g.drawText("v0.0.3", tagArea, juce::Justification::centred);
 
     // Бейдж статуса справа вверху
     const int modeIdx = static_cast<int>(processor.apvts.getRawParameterValue("mode")->load());
