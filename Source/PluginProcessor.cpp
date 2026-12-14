@@ -16,6 +16,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout MashTuneAudioProcessor::crea
 {
     std::vector<std::unique_ptr<juce::RangedAudioParameter>> params;
 
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID { "mode", 1 }, "Source Mode",
+        juce::StringArray { "Sidechain", "MIDI Editor", "MIDI In" }, 0));
+
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { "amount", 1 }, "Transfer",
         juce::NormalisableRange<float>(0.0f, 100.0f, 0.5f), 100.0f,
@@ -41,7 +45,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout MashTuneAudioProcessor::crea
 
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { "gate", 1 }, "Gate",
-        juce::NormalisableRange<float>(-60.0f, -12.0f, 0.5f), -42.0f,
+        juce::NormalisableRange<float>(-60.0f, -12.0f, 0.5f), -40.0f,
         juce::AudioParameterFloatAttributes()
             .withStringFromValueFunction([](float v, int) { return juce::String(static_cast<int>(std::round(v))) + " dB"; })));
 
@@ -95,11 +99,8 @@ void MashTuneAudioProcessor::prepareToPlay(double sampleRate, int /*samplesPerBl
     mainDetector.prepare(sampleRate, 2048, 256);
     refDetector.prepare(sampleRate, 2048, 256);
 
-    // Вокальный профиль STFT: окно ~60 мс с 4-кратным перекрытием вместо миксовых 120 мс
-    const int intervalSamples = std::max(128, static_cast<int>(sampleRate * 0.015));
-    const int blockSamples    = intervalSamples * 4;
-    stretch.configure(configuredChannels, blockSamples, intervalSamples);
-    stretch.setFormantBase(static_cast<float>(180.0 / sampleRate));
+    // Полноразмерный чистый спектральный профиль Signalsmith Stretch
+    stretch.presetDefault(configuredChannels, static_cast<float>(sampleRate));
     stretch.reset();
 
     totalLatency = stretch.inputLatency() + stretch.outputLatency();
@@ -116,8 +117,13 @@ void MashTuneAudioProcessor::prepareToPlay(double sampleRate, int /*samplesPerBl
     dryDelayBuffer.clear();
     dryDelayPos = 0;
 
+    activeMidiNotes.clear();
+    activeMidiNotes.reserve(32);
+
     smoothedSemitones = 0.0f;
     targetSemitones = 0.0f;
+    smoothedMainMidi = 0.0f;
+    mainUnvoicedFrames = 0;
     holdCounter = 0;
 }
 
@@ -128,17 +134,66 @@ static float freqToMidi(float freq)
 
 static float softLimit(float x)
 {
-    constexpr float threshold = 0.85f;
-    constexpr float knee = 0.14f;
+    constexpr float threshold = 0.92f;
+    constexpr float knee = 0.075f;
     const float ax = std::abs(x);
     if (ax <= threshold)
         return x;
     return std::copysign(threshold + knee * std::tanh((ax - threshold) / knee), x);
 }
 
-void MashTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+void MashTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     juce::ScopedNoDenormals noDenormals;
+
+    // 1. Обработка входящего MIDI из DAW (для режима MIDI In)
+    for (const auto metadata : midiMessages)
+    {
+        const auto msg = metadata.getMessage();
+        if (msg.isNoteOn())
+        {
+            const int noteNum = msg.getNoteNumber();
+            activeMidiNotes.erase(std::remove(activeMidiNotes.begin(), activeMidiNotes.end(), noteNum),
+                                  activeMidiNotes.end());
+            if (activeMidiNotes.size() < 32)
+                activeMidiNotes.push_back(noteNum);
+        }
+        else if (msg.isNoteOff())
+        {
+            const int noteNum = msg.getNoteNumber();
+            activeMidiNotes.erase(std::remove(activeMidiNotes.begin(), activeMidiNotes.end(), noteNum),
+                                  activeMidiNotes.end());
+        }
+        else if (msg.isAllNotesOff() || msg.isAllSoundOff())
+        {
+            activeMidiNotes.clear();
+        }
+    }
+
+    const int liveMidiNote = activeMidiNotes.empty() ? -1 : activeMidiNotes.back();
+    uiLiveMidiNote.store(liveMidiNote);
+
+    // 2. Синхронизация с таймлайном DAW (для встроенного MIDI Editor)
+    double blockStartPpq = uiPlayheadPpq.load();
+    double bpm = 120.0;
+    bool isPlaying = false;
+
+    if (auto* playHead = getPlayHead())
+    {
+        if (auto pos = playHead->getPosition())
+        {
+            isPlaying = pos->getIsPlaying();
+            if (auto ppq = pos->getPpqPosition())
+                blockStartPpq = *ppq;
+            if (auto b = pos->getBpm())
+                bpm = std::max(20.0, *b);
+        }
+    }
+
+    uiPlayheadPpq.store(blockStartPpq);
+    uiIsPlaying.store(isPlaying);
+
+    const double ppqPerSample = bpm / (60.0 * currentSampleRate);
 
     auto mainBus = getBusBuffer(buffer, true, 0);
     const int numSamples = mainBus.getNumSamples();
@@ -148,6 +203,7 @@ void MashTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce
     auto scBus = hasSidechain ? getBusBuffer(buffer, true, 1) : juce::AudioBuffer<float>();
     const int numScCh = hasSidechain ? scBus.getNumChannels() : 0;
 
+    const int   sourceMode      = static_cast<int>(apvts.getRawParameterValue("mode")->load());
     const float amount          = apvts.getRawParameterValue("amount")->load() * 0.01f;
     const float speedMs         = apvts.getRawParameterValue("speed")->load();
     const float formantShift    = apvts.getRawParameterValue("formant")->load();
@@ -158,11 +214,10 @@ void MashTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce
     const int   scaleMode       = static_cast<int>(apvts.getRawParameterValue("scale")->load());
     const int   rootNote        = static_cast<int>(apvts.getRawParameterValue("root")->load());
 
-    const float gateLinear      = juce::Decibels::decibelsToGain(gateDb);
-    const float sampleCoeff     = std::exp(-1.0f / (static_cast<float>(currentSampleRate) * (speedMs * 0.001f)));
-    const int   maxHoldSamples  = static_cast<int>(currentSampleRate * 0.35);
-    // Не питч-шифтим шипящие и воздух выше 3.6 кГц — убирает металлический песок на верхах
-    const float tonalityLimit   = 3600.0f / static_cast<float>(currentSampleRate);
+    const float gateLinear     = juce::Decibels::decibelsToGain(gateDb);
+    const float sampleCoeff    = std::exp(-1.0f / (static_cast<float>(currentSampleRate) * (speedMs * 0.001f)));
+    const int   maxHoldSamples = static_cast<int>(currentSampleRate * 0.28);
+    const float tonalityLimit  = 8000.0f / static_cast<float>(currentSampleRate);
 
     float scPeak = 0.0f;
 
@@ -194,16 +249,65 @@ void MashTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce
             {
                 const float fMain = mainDetector.getFrequency();
                 const float fRef  = refDetector.getFrequency();
-                const bool mainVoiced = (fMain > 75.0f && mainDetector.getConfidence() > 0.78f);
-                const bool refVoiced  = (fRef  > 75.0f && refDetector.getConfidence()  > 0.78f);
+                const bool mainVoiced = (fMain > 75.0f && mainDetector.getConfidence() > 0.76f);
+                const bool refVoiced  = (fRef  > 75.0f && refDetector.getConfidence()  > 0.76f);
 
-                if (mainVoiced && refVoiced)
+                // Всегда обновляем детекцию Sidechain (нужно для REC REF даже в режиме MIDI Editor)
+                const float snappedRefMidi = refVoiced
+                    ? ScaleQuantizer::snap(freqToMidi(fRef), scaleMode, rootNote)
+                    : 0.0f;
+                uiRefMidiNote.store(snappedRefMidi);
+
+                // Сглаживаем входящую ноту вокала (убирает дрожание и FM-искажения в вокодере)
+                if (mainVoiced)
                 {
-                    const float mainMidi = freqToMidi(fMain);
-                    const float refMidi  = ScaleQuantizer::snap(freqToMidi(fRef), scaleMode, rootNote);
-                    float diff = refMidi - mainMidi;
+                    const float rawMain = freqToMidi(fMain);
+                    if (smoothedMainMidi < 20.0f || mainUnvoicedFrames > 18)
+                        smoothedMainMidi = rawMain;
+                    else
+                    {
+                        const float jump = rawMain - smoothedMainMidi;
+                        if (std::abs(jump) < 9.0f)
+                            smoothedMainMidi = 0.6f * smoothedMainMidi + 0.4f * rawMain;
+                        else
+                            smoothedMainMidi += std::clamp(jump, -3.0f, 3.0f);
+                    }
+                    mainUnvoicedFrames = 0;
+                    uiMainMidiNote.store(smoothedMainMidi);
+                }
+                else
+                {
+                    ++mainUnvoicedFrames;
+                    if (mainUnvoicedFrames > 18)
+                        uiMainMidiNote.store(0.0f);
+                }
 
-                    if (octaveMode == 0) // Auto (Smart): мягкий коридор ±7.5 st без экстремальных растяжек
+                // Выбираем целевую ноту в зависимости от режима
+                float targetMidi = 0.0f;
+                if (sourceMode == 0) // Sidechain
+                {
+                    targetMidi = snappedRefMidi;
+                }
+                else if (sourceMode == 1) // Встроенный MIDI Editor
+                {
+                    const double samplePpq = blockStartPpq + (isPlaying ? (static_cast<double>(idx) * ppqPerSample) : 0.0);
+                    const int edNote = noteTrack.getNoteAtPpq(samplePpq);
+                    if (edNote >= 24)
+                        targetMidi = static_cast<float>(edNote);
+                }
+                else // MIDI In (из Piano Roll DAW)
+                {
+                    if (liveMidiNote >= 24)
+                        targetMidi = static_cast<float>(liveMidiNote);
+                }
+
+                uiTargetMidiNote.store(targetMidi);
+
+                if (mainVoiced && targetMidi >= 24.0f)
+                {
+                    float diff = targetMidi - smoothedMainMidi;
+
+                    if (octaveMode == 0) // Auto (Smart) с гистерезисом
                     {
                         float baseDiff = diff;
                         while (baseDiff > 6.0f)  baseDiff -= 12.0f;
@@ -217,7 +321,7 @@ void MashTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce
                             const float candidates[2] = { baseDiff - 12.0f, baseDiff + 12.0f };
                             for (float cand : candidates)
                             {
-                                if (cand >= -7.5f && cand <= 7.5f)
+                                if (cand >= -9.0f && cand <= 9.0f)
                                 {
                                     const float dist = std::abs(cand - smoothedSemitones);
                                     if (dist < bestDist)
@@ -243,25 +347,19 @@ void MashTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce
                         diff += 12.0f;
                     }
 
-                    const float nextTarget = std::clamp(diff, -14.0f, 14.0f) * amount;
-
-                    if (holdCounter > 0 && std::abs(nextTarget - targetSemitones) > 8.5f)
-                        targetSemitones += std::clamp(nextTarget - targetSemitones, -3.5f, 3.5f);
-                    else
-                        targetSemitones = nextTarget;
-
+                    targetSemitones = std::clamp(diff, -16.0f, 16.0f) * amount;
                     holdCounter = maxHoldSamples;
-
-                    uiMainMidiNote.store(mainMidi);
-                    uiRefMidiNote.store(refMidi);
                     uiPitchLocked.store(true);
                 }
                 else
                 {
-                    uiMainMidiNote.store(mainVoiced ? freqToMidi(fMain) : 0.0f);
-                    uiRefMidiNote.store(refVoiced ? ScaleQuantizer::snap(freqToMidi(fRef), scaleMode, rootNote) : 0.0f);
-
-                    if (holdCounter <= 0)
+                    if (sourceMode != 0 && targetMidi < 24.0f)
+                    {
+                        // В MIDI-режимах, если нота не нажата/не нарисована — мягко возвращаем голос в исходный питч
+                        targetSemitones = 0.0f;
+                        uiPitchLocked.store(false);
+                    }
+                    else if (holdCounter <= 0)
                     {
                         targetSemitones = 0.0f;
                         uiPitchLocked.store(false);
@@ -291,14 +389,9 @@ void MashTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce
         const float sliceCoeff = std::pow(sampleCoeff, static_cast<float>(slice));
         smoothedSemitones = sliceCoeff * smoothedSemitones + (1.0f - sliceCoeff) * targetSemitones;
 
-        // Мягкая компенсация формант: не ломает тембр и не даёт хрипа при больших сдвигах вверх
-        const float compRatio = (smoothedSemitones > 4.0f) ? 0.65f : 0.85f;
-        const float effectiveFormant = preserveFormant
-            ? std::clamp(formantShift - smoothedSemitones * compRatio, -7.5f, 7.5f)
-            : std::clamp(formantShift, -12.0f, 12.0f);
-
+        // Нативная точная компенсация формант Signalsmith Stretch (без "бурундука" и без хрипа)
         stretch.setTransposeSemitones(smoothedSemitones, tonalityLimit);
-        stretch.setFormantSemitones(effectiveFormant, false);
+        stretch.setFormantSemitones(formantShift, preserveFormant);
 
         stretch.process(scratchIn.getArrayOfWritePointers(), slice,
                         scratchOut.getArrayOfWritePointers(), slice);
@@ -323,14 +416,25 @@ void MashTuneAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
 {
     auto state = apvts.copyState();
     std::unique_ptr<juce::XmlElement> xml(state.createXml());
-    copyXmlToBinary(*xml, destData);
+    if (xml != nullptr)
+    {
+        xml->addChildElement(noteTrack.toXml().release());
+        copyXmlToBinary(*xml, destData);
+    }
 }
 
 void MashTuneAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
 {
     std::unique_ptr<juce::XmlElement> xmlState(getXmlFromBinary(data, sizeInBytes));
     if (xmlState != nullptr && xmlState->hasTagName(apvts.state.getType()))
+    {
+        if (auto* notesXml = xmlState->getChildByName("EditorNotes"))
+        {
+            noteTrack.fromXml(*notesXml);
+            xmlState->removeChildElement(notesXml, true);
+        }
         apvts.replaceState(juce::ValueTree::fromXml(*xmlState));
+    }
 }
 
 juce::AudioProcessorEditor* MashTuneAudioProcessor::createEditor()
