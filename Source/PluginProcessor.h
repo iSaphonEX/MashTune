@@ -1,6 +1,7 @@
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "signalsmith-stretch.h"
+#include <array>
 #include <atomic>
 #include <vector>
 #include "YinPitchDetector.h"
@@ -65,8 +66,10 @@ private:
     juce::AudioBuffer<float> scratchOut;
     juce::AudioBuffer<float> dryDelayBuffer;
 
-    // Буфер синхронизации сдвига питча с центром FFT-окна Signalsmith Stretch
+    // Буферы синхронизации сдвига и обхода согласных (Consonant Bypass)
     std::vector<float> shiftDelayBuf;
+    std::vector<float> voicedDelayBuf;
+    std::array<float, kSubBlockSize> sliceVoicedBlend {};
     int shiftDelaySamples = 0;
     int shiftDelayPos = 0;
 
@@ -78,8 +81,9 @@ private:
 
     double currentSampleRate = 44100.0;
 
-    // Раздельное управление: мгновенная компенсация входа + управляемый глайд цели
+    // Отслеживание основной ноты + сохранение естественного вибрато
     float currentMainMidi   = 0.0f;
+    float stableMainMidi    = 0.0f;
     float glidedTargetMidi  = 0.0f;
     float lastValidTarget   = 0.0f;
     float desiredShift      = 0.0f;
@@ -92,6 +96,16 @@ private:
     float avgMainMidi       = 0.0f;
     float avgTargetMidi     = 0.0f;
     float autoOctaveOffset  = 0.0f;
+
+    // Лёгкий детектор шипящих/согласных (Consonant Bypass)
+    float sibHpAlpha        = 0.7f;
+    float sibHpPrevIn       = 0.0f;
+    float sibHpPrevOut      = 0.0f;
+    float sibLowEnv         = 0.0f;
+    float sibHighEnv        = 0.0f;
+    float sibEnvCoeff       = 0.99f;
+    float voicedBlend       = 0.0f;
+    float voicedBlendCoeff  = 0.995f;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MashTuneAudioProcessor)
 };
