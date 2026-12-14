@@ -26,11 +26,14 @@ juce::AudioProcessorValueTreeState::ParameterLayout MashTuneAudioProcessor::crea
         juce::AudioParameterFloatAttributes()
             .withStringFromValueFunction([](float v, int) { return juce::String(static_cast<int>(std::round(v))) + "%"; })));
 
+    // 0 ms по умолчанию — мгновенная 100% привязка к целевой ноте
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { "speed", 1 }, "Speed",
-        juce::NormalisableRange<float>(5.0f, 250.0f, 1.0f, 0.45f), 45.0f,
+        juce::NormalisableRange<float>(0.0f, 200.0f, 1.0f, 0.5f), 0.0f,
         juce::AudioParameterFloatAttributes()
-            .withStringFromValueFunction([](float v, int) { return juce::String(static_cast<int>(std::round(v))) + " ms"; })));
+            .withStringFromValueFunction([](float v, int) {
+                return (v < 0.5f) ? juce::String("0 ms (LOCK)") : (juce::String(static_cast<int>(std::round(v))) + " ms");
+            })));
 
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { "formant", 1 }, "Formant Shift",
@@ -45,7 +48,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout MashTuneAudioProcessor::crea
 
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { "gate", 1 }, "Gate",
-        juce::NormalisableRange<float>(-60.0f, -12.0f, 0.5f), -40.0f,
+        juce::NormalisableRange<float>(-60.0f, -12.0f, 0.5f), -42.0f,
         juce::AudioParameterFloatAttributes()
             .withStringFromValueFunction([](float v, int) { return juce::String(static_cast<int>(std::round(v))) + " dB"; })));
 
@@ -57,7 +60,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout MashTuneAudioProcessor::crea
 
     params.push_back(std::make_unique<juce::AudioParameterChoice>(
         juce::ParameterID { "octave", 1 }, "Octave Mode",
-        juce::StringArray { "Auto Register", "-2 Octaves", "-1 Octave", "Exact Match", "+1 Octave", "+2 Octaves" }, 0));
+        juce::StringArray { "Exact Match", "Auto Register", "Auto (Closest)", "-1 Octave", "+1 Octave", "-2 Octaves", "+2 Octaves" }, 0));
 
     params.push_back(std::make_unique<juce::AudioParameterChoice>(
         juce::ParameterID { "scale", 1 }, "Scale Snap",
@@ -96,65 +99,43 @@ void MashTuneAudioProcessor::prepareToPlay(double sampleRate, int /*samplesPerBl
     currentSampleRate = sampleRate;
     configuredChannels = juce::jlimit(1, 2, getMainBusNumOutputChannels());
 
-    mainDetector.prepare(sampleRate, 2048, 256);
-    refDetector.prepare(sampleRate, 2048, 256);
+    mainDetector.prepare(sampleRate);
+    refDetector.prepare(sampleRate);
 
-    // Вокальный движок Rubber Band R3 LiveShifter с сохранением формант и связным стерео
-    const RubberBand::RubberBandLiveShifter::Options rbOpts =
-        RubberBand::RubberBandLiveShifter::OptionWindowShort
-        | RubberBand::RubberBandLiveShifter::OptionFormantPreserved
-        | RubberBand::RubberBandLiveShifter::OptionChannelsTogether;
+    stretch.presetDefault(configuredChannels, static_cast<float>(sampleRate));
+    stretch.reset();
 
-    liveShifter = std::make_unique<RubberBand::RubberBandLiveShifter>(
-        static_cast<size_t>(std::round(sampleRate)),
-        static_cast<size_t>(configuredChannels),
-        rbOpts);
-
-    liveShifter->setPitchScale(1.0);
-    liveShifter->setFormantScale(0.0);
-
-    rbBlockSize = std::max(64, static_cast<int>(liveShifter->getBlockSize()));
-    const int rbDelay = static_cast<int>(liveShifter->getStartDelay());
-    totalLatency = rbBlockSize + rbDelay;
+    totalLatency = stretch.inputLatency() + stretch.outputLatency();
     setLatencySamples(totalLatency);
 
-    rbInFifo.setSize(configuredChannels, rbBlockSize, false, true, true);
-    rbOutFifo.setSize(configuredChannels, rbBlockSize, false, true, true);
-    rbInFifo.clear();
-    rbOutFifo.clear();
-    rbFifoPos = 0;
+    // Точная синхронизация управляющего питча с центром FFT-окна Signalsmith Stretch
+    const int yinLatency = mainDetector.getLookaheadSamples();
+    shiftDelaySamples = std::max(0, stretch.inputLatency() - yinLatency);
+    shiftDelayBuf.assign(static_cast<size_t>(std::max(1, shiftDelaySamples)), 0.0f);
+    shiftDelayPos = 0;
+
+    scratchIn.setSize(configuredChannels, kSubBlockSize, false, true, true);
+    scratchOut.setSize(configuredChannels, kSubBlockSize, false, true, true);
 
     dryDelayBuffer.setSize(configuredChannels, std::max(1, totalLatency), false, true, true);
     dryDelayBuffer.clear();
-    voicedDelayBuf.assign(static_cast<size_t>(std::max(1, totalLatency)), 0.0f);
     dryDelayPos = 0;
 
     activeMidiNotes.clear();
     activeMidiNotes.reserve(32);
 
-    smoothedSemitones = 0.0f;
-    targetSemitones = 0.0f;
-    smoothedMainMidi = 0.0f;
-    mainUnvoicedFrames = 0;
-    holdCounter = 0;
-    pitchLockedLocal = false;
+    currentMainMidi   = 0.0f;
+    glidedTargetMidi  = 0.0f;
+    lastValidTarget   = 0.0f;
+    desiredShift      = 0.0f;
+    controlSemitones  = 0.0f;
+    isMainVoicedLocal = false;
+    refHoldCounter    = 0;
+    mainHoldCounter   = 0;
 
-    avgMainMidi = 0.0f;
-    avgTargetMidi = 0.0f;
-    autoOctaveOffset = 0.0f;
-
-    // 1-полюсный ФВЧ на 2400 Гц для детекции шипящих/согласных
-    constexpr float twoPi = 6.28318530718f;
-    const float rc = 1.0f / (twoPi * 2400.0f);
-    const float dt = 1.0f / static_cast<float>(sampleRate);
-    sibHpAlpha = rc / (rc + dt);
-    sibHpPrevIn = 0.0f;
-    sibHpPrevOut = 0.0f;
-    sibLowEnv = 0.0f;
-    sibHighEnv = 0.0f;
-    sibEnvCoeff = std::exp(-1.0f / (static_cast<float>(sampleRate) * 0.006f));
-    voicedBlend = 0.0f;
-    voicedBlendCoeff = std::exp(-1.0f / (static_cast<float>(sampleRate) * 0.010f));
+    avgMainMidi       = 0.0f;
+    avgTargetMidi     = 0.0f;
+    autoOctaveOffset  = 0.0f;
 }
 
 static float freqToMidi(float freq)
@@ -176,10 +157,7 @@ void MashTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce
 {
     juce::ScopedNoDenormals noDenormals;
 
-    if (!liveShifter)
-        return;
-
-    // 1. Входящий MIDI (режим MIDI In)
+    // 1. Входящий MIDI из DAW (режим MIDI In)
     for (const auto metadata : midiMessages)
     {
         const auto msg = metadata.getMessage();
@@ -247,222 +225,232 @@ void MashTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce
     const int   scaleMode       = static_cast<int>(apvts.getRawParameterValue("scale")->load());
     const int   rootNote        = static_cast<int>(apvts.getRawParameterValue("root")->load());
 
-    const float gateLinear     = juce::Decibels::decibelsToGain(gateDb);
-    const float sampleCoeff    = std::exp(-1.0f / (static_cast<float>(currentSampleRate) * (speedMs * 0.001f)));
-    const int   maxHoldSamples = static_cast<int>(currentSampleRate * 0.25);
+    const float gateLinear      = juce::Decibels::decibelsToGain(gateDb);
+    const float glideCoeff      = (speedMs < 0.5f)
+        ? 0.0f
+        : std::exp(-1.0f / (static_cast<float>(currentSampleRate) * (speedMs * 0.001f)));
+    const float antiClickCoeff  = std::exp(-1.0f / (static_cast<float>(currentSampleRate) * 0.003f));
+    const float releaseCoeff    = std::exp(-1.0f / (static_cast<float>(currentSampleRate) * 0.045f));
 
-    constexpr float kHeadroomIn  = 0.70710678f; // -3 dB перед вокодером против перегруза
-    constexpr float kHeadroomOut = 1.41421356f; // +3 dB после вокодера
+    const int   maxRefHold      = static_cast<int>(currentSampleRate * 0.20); // 200 мс удержания цели на коротких паузах
+    const int   maxMainHold     = static_cast<int>(currentSampleRate * 0.10); // 100 мс удержания через согласные
+    const float tonalityLimit   = 8000.0f / static_cast<float>(currentSampleRate);
+
+    constexpr float kHeadroomIn  = 0.79432823f; // -2 dB запаса против перегруза
+    constexpr float kHeadroomOut = 1.25892541f; // +2 dB возврат громкости
 
     float scPeak = 0.0f;
 
-    for (int i = 0; i < numSamples; ++i)
+    for (int offset = 0; offset < numSamples; offset += kSubBlockSize)
     {
-        float mainMono = mainBus.getSample(0, i);
-        if (numMainCh > 1)
-            mainMono = 0.5f * (mainMono + mainBus.getSample(1, i));
+        const int slice = std::min(kSubBlockSize, numSamples - offset);
+        float alignedSemitonesForBlock = controlSemitones;
 
-        float scMono = 0.0f;
-        if (numScCh > 0)
+        for (int s = 0; s < slice; ++s)
         {
-            scMono = scBus.getSample(0, i);
-            if (numScCh > 1)
-                scMono = 0.5f * (scMono + scBus.getSample(1, i));
-            scPeak = std::max(scPeak, std::abs(scMono));
-        }
+            const int idx = offset + s;
 
-        // Быстрый детектор глухих согласных и шипящих (с/ш/т/к/вдохи)
-        const float highPart = sibHpAlpha * (sibHpPrevOut + mainMono - sibHpPrevIn);
-        sibHpPrevIn = mainMono;
-        sibHpPrevOut = highPart;
-        const float lowPart = mainMono - highPart;
+            float mainMono = mainBus.getSample(0, idx);
+            if (numMainCh > 1)
+                mainMono = 0.5f * (mainMono + mainBus.getSample(1, idx));
 
-        sibHighEnv = sibEnvCoeff * sibHighEnv + (1.0f - sibEnvCoeff) * std::abs(highPart);
-        sibLowEnv  = sibEnvCoeff * sibLowEnv  + (1.0f - sibEnvCoeff) * std::abs(lowPart);
-        const bool isSibilant = (sibHighEnv > sibLowEnv * 1.15f) && (sibHighEnv > gateLinear * 0.4f);
-
-        const bool mainUpdated = mainDetector.pushSample(mainMono, gateLinear);
-        const bool refUpdated  = refDetector.pushSample(scMono, gateLinear);
-
-        if (mainUpdated || refUpdated)
-        {
-            const float fMain = mainDetector.getFrequency();
-            const float fRef  = refDetector.getFrequency();
-            const bool mainVoiced = (fMain > 75.0f && mainDetector.getConfidence() > 0.76f);
-            const bool refVoiced  = (fRef  > 75.0f && refDetector.getConfidence()  > 0.76f);
-
-            const float snappedRefMidi = refVoiced
-                ? ScaleQuantizer::snap(freqToMidi(fRef), scaleMode, rootNote)
-                : 0.0f;
-            uiRefMidiNote.store(snappedRefMidi);
-
-            // Адаптивное сглаживание входного вокала: гасит мелкое вибрато, но быстро ловит смену ноты
-            if (mainVoiced)
+            float scMono = 0.0f;
+            if (numScCh > 0)
             {
-                const float rawMain = freqToMidi(fMain);
-                if (smoothedMainMidi < 20.0f || mainUnvoicedFrames > 16)
+                scMono = scBus.getSample(0, idx);
+                if (numScCh > 1)
+                    scMono = 0.5f * (scMono + scBus.getSample(1, idx));
+                scPeak = std::max(scPeak, std::abs(scMono));
+            }
+
+            const bool mainUpdated = mainDetector.pushSample(mainMono, gateLinear);
+            const bool refUpdated  = refDetector.pushSample(scMono, gateLinear);
+
+            if (mainUpdated || refUpdated)
+            {
+                const float fMain = mainDetector.getFrequency();
+                const float fRef  = refDetector.getFrequency();
+                const bool mainVoiced = (fMain > 70.0f && mainDetector.getConfidence() > 0.72f);
+                const bool refVoiced  = (fRef  > 70.0f && refDetector.getConfidence()  > 0.72f);
+
+                const float snappedRefMidi = refVoiced
+                    ? ScaleQuantizer::snap(freqToMidi(fRef), scaleMode, rootNote)
+                    : 0.0f;
+                uiRefMidiNote.store(snappedRefMidi);
+
+                // Мгновенное и точное отслеживание входного вокала (без отставания!)
+                if (mainVoiced)
                 {
-                    smoothedMainMidi = rawMain;
+                    currentMainMidi = freqToMidi(fMain);
+                    isMainVoicedLocal = true;
+                    mainHoldCounter = maxMainHold;
+                    uiMainMidiNote.store(currentMainMidi);
                 }
                 else
                 {
-                    const float jump = rawMain - smoothedMainMidi;
-                    const float absJump = std::abs(jump);
-                    if (absJump < 1.3f)
-                        smoothedMainMidi = 0.84f * smoothedMainMidi + 0.16f * rawMain;
-                    else if (absJump < 8.5f)
-                        smoothedMainMidi = 0.45f * smoothedMainMidi + 0.55f * rawMain;
-                    else
-                        smoothedMainMidi += std::clamp(jump, -3.5f, 3.5f);
+                    isMainVoicedLocal = false;
+                    if (mainHoldCounter <= 0)
+                        uiMainMidiNote.store(0.0f);
                 }
-                mainUnvoicedFrames = 0;
-                uiMainMidiNote.store(smoothedMainMidi);
-            }
-            else
-            {
-                ++mainUnvoicedFrames;
-                if (mainUnvoicedFrames > 16)
-                    uiMainMidiNote.store(0.0f);
-            }
 
-            // Определяем целевую ноту для текущего режима
-            float rawTargetMidi = 0.0f;
-            if (sourceMode == 0)
-            {
-                rawTargetMidi = snappedRefMidi;
-            }
-            else if (sourceMode == 1)
-            {
-                const double samplePpq = blockStartPpq + (isPlaying ? (static_cast<double>(i) * ppqPerSample) : 0.0);
-                const int edNote = noteTrack.getNoteAtPpq(samplePpq);
-                if (edNote >= 24)
-                    rawTargetMidi = static_cast<float>(edNote);
-            }
-            else
-            {
-                if (liveMidiNote >= 24)
-                    rawTargetMidi = static_cast<float>(liveMidiNote);
-            }
-
-            if (mainVoiced && rawTargetMidi >= 24.0f)
-            {
-                // Обновляем средний регистр обоих голосов для Auto Register (без перебросов внутри фразы)
-                if (avgMainMidi < 20.0f)   avgMainMidi   = smoothedMainMidi;
-                else                       avgMainMidi   = 0.985f * avgMainMidi   + 0.015f * smoothedMainMidi;
-
-                if (avgTargetMidi < 20.0f) avgTargetMidi = rawTargetMidi;
-                else                       avgTargetMidi = 0.985f * avgTargetMidi + 0.015f * rawTargetMidi;
-
-                const float meanDiff = avgMainMidi - avgTargetMidi;
-                const float desiredOct = std::clamp(std::round(meanDiff / 12.0f) * 12.0f, -24.0f, 24.0f);
-                if (std::abs(meanDiff - autoOctaveOffset) > 7.5f)
-                    autoOctaveOffset = desiredOct;
-
-                float octOffset = 0.0f;
-                switch (octaveMode)
+                // Определяем сырую целевую ноту
+                float rawTargetMidi = 0.0f;
+                if (sourceMode == 0)
                 {
-                    case 0: octOffset = autoOctaveOffset; break; // Auto Register
-                    case 1: octOffset = -24.0f;           break; // -2 Octaves
-                    case 2: octOffset = -12.0f;           break; // -1 Octave
-                    case 3: octOffset =   0.0f;           break; // Exact Match
-                    case 4: octOffset =  12.0f;           break; // +1 Octave
-                    case 5: octOffset =  24.0f;           break; // +2 Octaves
-                    default: break;
+                    rawTargetMidi = snappedRefMidi;
+                }
+                else if (sourceMode == 1)
+                {
+                    const double samplePpq = blockStartPpq + (isPlaying ? (static_cast<double>(idx) * ppqPerSample) : 0.0);
+                    const int edNote = noteTrack.getNoteAtPpq(samplePpq);
+                    if (edNote >= 24)
+                        rawTargetMidi = static_cast<float>(edNote);
+                }
+                else
+                {
+                    if (liveMidiNote >= 24)
+                        rawTargetMidi = static_cast<float>(liveMidiNote);
                 }
 
-                const float effectiveTarget = rawTargetMidi + octOffset;
-                const float diff = effectiveTarget - smoothedMainMidi;
+                // Применяем выбранный режим октавы
+                float effectiveTarget = 0.0f;
+                if (rawTargetMidi >= 24.0f)
+                {
+                    if (isMainVoicedLocal)
+                    {
+                        if (avgMainMidi < 20.0f)   avgMainMidi   = currentMainMidi;
+                        else                       avgMainMidi   = 0.985f * avgMainMidi   + 0.015f * currentMainMidi;
 
-                targetSemitones = std::clamp(diff, -14.0f, 14.0f) * amount;
-                holdCounter = maxHoldSamples;
-                pitchLockedLocal = true;
+                        if (avgTargetMidi < 20.0f) avgTargetMidi = rawTargetMidi;
+                        else                       avgTargetMidi = 0.985f * avgTargetMidi + 0.015f * rawTargetMidi;
 
-                uiTargetMidiNote.store(effectiveTarget);
+                        const float meanDiff = avgMainMidi - avgTargetMidi;
+                        const float desiredOct = std::clamp(std::round(meanDiff / 12.0f) * 12.0f, -24.0f, 24.0f);
+                        if (std::abs(meanDiff - autoOctaveOffset) > 7.5f)
+                            autoOctaveOffset = desiredOct;
+                    }
+
+                    switch (octaveMode)
+                    {
+                        case 0: // Exact Match — 100% точная нота и октава референса
+                            effectiveTarget = rawTargetMidi;
+                            break;
+                        case 1: // Auto Register — сдвиг целой октавой по среднему регистру
+                            effectiveTarget = rawTargetMidi + autoOctaveOffset;
+                            break;
+                        case 2: // Auto (Closest) — ближайшая октава ±6 st
+                        {
+                            effectiveTarget = rawTargetMidi;
+                            if (currentMainMidi >= 24.0f)
+                            {
+                                while (effectiveTarget - currentMainMidi >  6.0f) effectiveTarget -= 12.0f;
+                                while (effectiveTarget - currentMainMidi < -6.0f) effectiveTarget += 12.0f;
+                            }
+                            break;
+                        }
+                        case 3: effectiveTarget = rawTargetMidi - 12.0f; break;
+                        case 4: effectiveTarget = rawTargetMidi + 12.0f; break;
+                        case 5: effectiveTarget = rawTargetMidi - 24.0f; break;
+                        case 6: effectiveTarget = rawTargetMidi + 24.0f; break;
+                        default: effectiveTarget = rawTargetMidi; break;
+                    }
+
+                    lastValidTarget = effectiveTarget;
+                    refHoldCounter = maxRefHold;
+                    uiTargetMidiNote.store(effectiveTarget);
+                }
+                else
+                {
+                    if (sourceMode != 0)
+                    {
+                        refHoldCounter = 0;
+                        lastValidTarget = 0.0f;
+                        uiTargetMidiNote.store(0.0f);
+                    }
+                    else if (refHoldCounter <= 0)
+                    {
+                        lastValidTarget = 0.0f;
+                        uiTargetMidiNote.store(0.0f);
+                    }
+                }
+            }
+
+            if (refHoldCounter  > 0) --refHoldCounter;
+            if (mainHoldCounter > 0) --mainHoldCounter;
+
+            // Мгновенное вычитание входного питча + управляемый глайд целевой ноты
+            const bool haveTarget = (lastValidTarget >= 24.0f) && (refHoldCounter > 0);
+            if (isMainVoicedLocal && haveTarget)
+            {
+                if (glidedTargetMidi < 24.0f || glideCoeff <= 0.0f)
+                    glidedTargetMidi = lastValidTarget;
+                else
+                    glidedTargetMidi = glideCoeff * glidedTargetMidi + (1.0f - glideCoeff) * lastValidTarget;
+
+                desiredShift = std::clamp(glidedTargetMidi - currentMainMidi, -24.0f, 24.0f) * amount;
+                controlSemitones = antiClickCoeff * controlSemitones + (1.0f - antiClickCoeff) * desiredShift;
                 uiPitchLocked.store(true);
             }
+            else if (mainHoldCounter <= 0 || !haveTarget)
+            {
+                if (!haveTarget)
+                    glidedTargetMidi = 0.0f;
+
+                desiredShift = 0.0f;
+                controlSemitones = releaseCoeff * controlSemitones;
+                uiPitchLocked.store(false);
+            }
+
+            // Подаём сдвиг через буфер выравнивания (0 мс доп. задержки, 100% попадание в FFT-окно)
+            if (shiftDelaySamples > 0)
+            {
+                alignedSemitonesForBlock = shiftDelayBuf[static_cast<size_t>(shiftDelayPos)];
+                shiftDelayBuf[static_cast<size_t>(shiftDelayPos)] = controlSemitones;
+                shiftDelayPos = (shiftDelayPos + 1) % shiftDelaySamples;
+            }
             else
             {
-                uiTargetMidiNote.store(rawTargetMidi >= 24.0f ? (rawTargetMidi + (octaveMode == 0 ? autoOctaveOffset : 0.0f)) : 0.0f);
+                alignedSemitonesForBlock = controlSemitones;
+            }
 
-                if (sourceMode != 0 && rawTargetMidi < 24.0f)
+            // Буферизация входа в Stretch и выровненного Dry
+            for (int ch = 0; ch < numMainCh; ++ch)
+            {
+                const float rawDry = mainBus.getSample(ch, idx);
+                scratchIn.setSample(ch, s, rawDry * kHeadroomIn);
+
+                if (totalLatency > 0)
                 {
-                    targetSemitones = 0.0f;
-                    pitchLockedLocal = false;
-                    uiPitchLocked.store(false);
-                }
-                else if (holdCounter <= 0)
-                {
-                    targetSemitones = 0.0f;
-                    pitchLockedLocal = false;
-                    uiPitchLocked.store(false);
+                    const float delayedDry = dryDelayBuffer.getSample(ch, dryDelayPos);
+                    dryDelayBuffer.setSample(ch, dryDelayPos, rawDry);
+                    mainBus.setSample(ch, idx, delayedDry);
                 }
             }
+
+            if (totalLatency > 0)
+                dryDelayPos = (dryDelayPos + 1) % totalLatency;
         }
 
-        if (holdCounter > 0) --holdCounter;
+        stretch.setTransposeSemitones(alignedSemitonesForBlock, tonalityLimit);
+        stretch.setFormantSemitones(formantShift, preserveFormant);
 
-        // Сглаживаем целевой сдвиг и огибающую обхода согласных
-        smoothedSemitones = sampleCoeff * smoothedSemitones + (1.0f - sampleCoeff) * targetSemitones;
+        stretch.process(scratchIn.getArrayOfWritePointers(), slice,
+                        scratchOut.getArrayOfWritePointers(), slice);
 
-        const bool wantShifted = pitchLockedLocal && !isSibilant && (std::abs(smoothedSemitones) > 0.04f);
-        const float blendTarget = wantShifted ? 1.0f : 0.0f;
-        voicedBlend = voicedBlendCoeff * voicedBlend + (1.0f - voicedBlendCoeff) * blendTarget;
-
-        // Синхронная задержка флага Consonant Bypass ровно на totalLatency
-        const float delayedVoicedBlend = voicedDelayBuf[static_cast<size_t>(dryDelayPos)];
-        voicedDelayBuf[static_cast<size_t>(dryDelayPos)] = voicedBlend;
-
-        // Потоковая обработка через FIFO-буфер RubberBandLiveShifter
         for (int ch = 0; ch < numMainCh; ++ch)
         {
-            const float rawDry = mainBus.getSample(ch, i);
-            const float wet    = rbOutFifo.getSample(ch, rbFifoPos) * kHeadroomOut;
-            rbInFifo.setSample(ch, rbFifoPos, rawDry * kHeadroomIn);
-
-            const float delayedDry = dryDelayBuffer.getSample(ch, dryDelayPos);
-            dryDelayBuffer.setSample(ch, dryDelayPos, rawDry);
-
-            // Чистый микс: гласные из Rubber Band R3 + нетронутые шипящие/согласные из Dry
-            const float cleanTuned = delayedDry * (1.0f - delayedVoicedBlend) + wet * delayedVoicedBlend;
-            const float outSample  = delayedDry * (1.0f - mix) + cleanTuned * mix;
-            mainBus.setSample(ch, i, softLimit(outSample));
-        }
-
-        dryDelayPos = (dryDelayPos + 1) % std::max(1, totalLatency);
-        ++rbFifoPos;
-
-        if (rbFifoPos >= rbBlockSize)
-        {
-            const double pitchScale = std::pow(2.0, static_cast<double>(smoothedSemitones) / 12.0);
-            liveShifter->setPitchScale(pitchScale);
-
-            if (preserveFormant)
-            {
-                liveShifter->setFormantOption(RubberBand::RubberBandLiveShifter::OptionFormantPreserved);
-                if (std::abs(formantShift) < 0.05f)
-                    liveShifter->setFormantScale(0.0);
-                else
-                    liveShifter->setFormantScale(std::pow(2.0, static_cast<double>(formantShift) / 12.0));
-            }
-            else
-            {
-                liveShifter->setFormantOption(RubberBand::RubberBandLiveShifter::OptionFormantShifted);
-                if (std::abs(formantShift) < 0.05f)
-                    liveShifter->setFormantScale(0.0);
-                else
-                    liveShifter->setFormantScale(pitchScale * std::pow(2.0, static_cast<double>(formantShift) / 12.0));
-            }
-
-            liveShifter->shift(rbInFifo.getArrayOfReadPointers(), rbOutFifo.getArrayOfWritePointers());
-            rbFifoPos = 0;
+            auto* dst = mainBus.getWritePointer(ch, offset);
+            const auto* wet = scratchOut.getReadPointer(ch);
+            for (int s = 0; s < slice; ++s)
+                dst[s] = softLimit(dst[s] * (1.0f - mix) + (wet[s] * kHeadroomOut) * mix);
         }
     }
 
     uiSidechainActive.store(scPeak > gateLinear * 0.5f);
-    uiShiftSemitones.store(smoothedSemitones);
+    uiShiftSemitones.store(controlSemitones);
 
     const float mainNote = uiMainMidiNote.load();
-    uiTunedMidiNote.store(mainNote > 0.0f ? (mainNote + smoothedSemitones) : 0.0f);
+    uiTunedMidiNote.store(mainNote > 0.0f ? (mainNote + controlSemitones) : 0.0f);
 }
 
 void MashTuneAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
