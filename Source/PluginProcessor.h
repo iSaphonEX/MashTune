@@ -1,13 +1,7 @@
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
-#if JUCE_WINDOWS
- #ifndef NOMINMAX
-  #define NOMINMAX
- #endif
-#endif
-#include "rubberband/RubberBandLiveShifter.h"
+#include "signalsmith-stretch.h"
 #include <atomic>
-#include <memory>
 #include <vector>
 #include "YinPitchDetector.h"
 #include "ScaleQuantizer.h"
@@ -60,47 +54,44 @@ public:
     std::atomic<int>    uiLiveMidiNote    { -1 };
 
 private:
+    static constexpr int kSubBlockSize = 128;
+
     YinPitchDetector mainDetector;
     YinPitchDetector refDetector;
-    std::unique_ptr<RubberBand::RubberBandLiveShifter> liveShifter;
+    signalsmith::stretch::SignalsmithStretch<float> stretch;
     MidiNoteTrack noteTrack;
 
-    // Буферы потоковой подачи в RubberBandLiveShifter и выравнивания Dry/Consonant Bypass
-    juce::AudioBuffer<float> rbInFifo;
-    juce::AudioBuffer<float> rbOutFifo;
+    juce::AudioBuffer<float> scratchIn;
+    juce::AudioBuffer<float> scratchOut;
     juce::AudioBuffer<float> dryDelayBuffer;
-    std::vector<float>       voicedDelayBuf;
+
+    // Буфер синхронизации сдвига питча с центром FFT-окна Signalsmith Stretch
+    std::vector<float> shiftDelayBuf;
+    int shiftDelaySamples = 0;
+    int shiftDelayPos = 0;
 
     std::vector<int> activeMidiNotes;
 
     int configuredChannels = 2;
-    int rbBlockSize = 512;
-    int rbFifoPos = 0;
     int totalLatency = 0;
     int dryDelayPos = 0;
 
     double currentSampleRate = 44100.0;
-    float smoothedSemitones = 0.0f;
-    float targetSemitones = 0.0f;
-    float smoothedMainMidi = 0.0f;
-    int   mainUnvoicedFrames = 0;
-    int   holdCounter = 0;
-    bool  pitchLockedLocal = false;
 
-    // Умное выравнивание регистра (Auto Register)
-    float avgMainMidi = 0.0f;
-    float avgTargetMidi = 0.0f;
-    float autoOctaveOffset = 0.0f;
+    // Раздельное управление: мгновенная компенсация входа + управляемый глайд цели
+    float currentMainMidi   = 0.0f;
+    float glidedTargetMidi  = 0.0f;
+    float lastValidTarget   = 0.0f;
+    float desiredShift      = 0.0f;
+    float controlSemitones  = 0.0f;
+    bool  isMainVoicedLocal = false;
+    int   refHoldCounter    = 0;
+    int   mainHoldCounter   = 0;
 
-    // Быстрый детектор шипящих/согласных (Consonant Bypass)
-    float sibHpAlpha = 0.7f;
-    float sibHpPrevIn = 0.0f;
-    float sibHpPrevOut = 0.0f;
-    float sibLowEnv = 0.0f;
-    float sibHighEnv = 0.0f;
-    float sibEnvCoeff = 0.99f;
-    float voicedBlend = 0.0f;
-    float voicedBlendCoeff = 0.995f;
+    // Средние регистры для режима Auto Register
+    float avgMainMidi       = 0.0f;
+    float avgTargetMidi     = 0.0f;
+    float autoOctaveOffset  = 0.0f;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MashTuneAudioProcessor)
 };
